@@ -1166,8 +1166,20 @@ function loadJSON(key,fallback){
   try{ const raw=localStorage.getItem(key); return raw ? JSON.parse(raw) : fallback; }
   catch(e){ console.error('Erreur lecture stockage',key,e); return fallback; }
 }
+// une écriture modifiée doit porter une date plus récente, sinon la fusion avec le cloud
+// rétablit l'ancienne version (paiement ou avoir qui « disparaît »)
+function stampChanges(key,val){
+  if(!Array.isArray(val)) return;
+  const before=new Map(loadJSON(key,[]).map(x=>[recId(x), JSON.stringify(x)]));
+  const now=new Date().toISOString();
+  val.forEach(x=>{
+    const id=recId(x);
+    if(id && before.has(id) && before.get(id)!==JSON.stringify(x)) x.updatedAt=now;
+  });
+}
 function saveJSON(key,val){
   try{
+    stampChanges(key,val);
     localStorage.setItem(key,JSON.stringify(val));
     scheduleCloudPush(key);
     return true;
@@ -1490,10 +1502,10 @@ function renderDashboard(){
       const reste=montantDu(f)-(f.montantEncaisse||0);
       const days=daysBetween(f.invDate||f.createdAt.slice(0,10));
       const badge=ageBadge(days);
-      const partiel=f.status==='partiel'?` · reste ${FCFA(reste)} F`:'';
+      const partiel=(f.montantEncaisse||0)>0?` · reste ${FCFA(reste)} F`:'';
       return `<div class="dash-item">
         <div class="di-main"><div class="di-t">${f.client.name||'—'}</div>
-        <div class="di-s">${f.invNum} · ${FCFA(f.total)} F${partiel}</div></div>
+        <div class="di-s">${f.invNum} · ${FCFA(montantDu(f))} F${partiel}</div></div>
         <span class="di-age ${badge.cls}">${badge.txt}</span></div>`;
     }).join('');
   }
@@ -1971,6 +1983,31 @@ function montantDu(rec){
   if(rec.dedAmount>0) return (rec.net!==undefined && rec.net!==null) ? rec.net : Math.max(0,rec.total-rec.dedAmount);
   return rec.total;
 }
+// remet les factures en accord avec les reçus et les avoirs enregistrés
+function reconcileLedger(){
+  const docs=loadJSON(STORAGE_KEY_DOCS,[]);
+  const recus=loadJSON(STORAGE_KEY_RECUS,[]);
+  const count={}; docs.forEach(d=>{ count[d.invNum]=(count[d.invNum]||0)+1; });
+  const avoirs=new Map(docs.filter(d=>d.docType==='avoir').map(a=>[a.avoirForNum,a.invNum]));
+  const avant=JSON.stringify(docs);
+  let n=0;
+  docs.forEach(f=>{
+    if(f.docType!=='facture' || count[f.invNum]>1) return; // numéro en double : à régulariser à la main
+    let enc=f.montantEncaisse||0, status=f.status, avoirNum=f.avoirNum;
+    const rs=recus.filter(r=>r.invNum===f.invNum);
+    if(rs.length) enc=Math.max(0,rs.reduce((t,r)=>t+r.montant,0));
+    if(avoirs.has(f.invNum)){ status='annulee'; avoirNum=avoirs.get(f.invNum); }
+    else if(status!=='annulee' && rs.length) status = enc>=montantDu(f)-0.5 ? 'payee' : (enc>0 ? 'partiel' : 'emise');
+    if(enc!==(f.montantEncaisse||0) || status!==f.status || avoirNum!==f.avoirNum){
+      f.montantEncaisse=enc; f.status=status; if(avoirNum) f.avoirNum=avoirNum; n++;
+    }
+  });
+  if(!n) return;
+  if(!localStorage.getItem('bp_backup_avant_reparation')) localStorage.setItem('bp_backup_avant_reparation', avant);
+  saveJSON(STORAGE_KEY_DOCS,docs);
+  refreshActivePage();
+  showToast('🔧 '+n+' facture(s) remise(s) à jour d\'après les reçus et les avoirs.');
+}
 function statusInfo(rec){
   const map={
     envoye:{cls:'badge-envoye',txt:'⏳ En attente'},
@@ -2039,6 +2076,8 @@ function renderClasseur(){
     }
     if(r.docType==='facture' && (r.status==='emise' || r.status==='partiel')){
       actions+=`<button class="ra-btn go" onclick="openRecuModal('${r.invNum}')">🧾 Reçu</button>`;
+      if(Array.isArray(r.phases) && r.phases.length>1)
+        actions+=`<button class="ra-btn" onclick="generateEcheancePDF('${r.invNum}')" title="Déjà réglé, à payer maintenant, restant">💳 Échéance</button>`;
     }
     if(canDeleteDoc(r,docs)) actions+=`<button class="ra-btn danger" onclick="deleteDoc('${r.invNum}')">🗑</button>`;
     const linkInfo=(r.linkedDevisNum?`<br><small style="color:var(--gris-l)">← ${r.linkedDevisNum}</small>`:'')+
@@ -2317,6 +2356,134 @@ function generateRecuPDF(recuRec, factureRec){
 
   const safeName=(recuRec.client.name||'Client').replace(/[^a-zA-Z0-9]/g,'_');
   doc.save('Recu_BaoPixel_'+safeName+'_'+recuRec.recuNum+'.pdf');
+}
+
+// ==================== FACTURE D'ÉCHÉANCE ====================
+// Appelle le règlement de la prochaine phase d'une facture déjà émise.
+// N'écrit rien dans le classeur : le montant n'est pas facturé une seconde fois.
+function situationEcheance(fac, recus){
+  const paiements=recus.filter(r=>r.invNum===fac.invNum);
+  const encaisse=paiements.length ? Math.max(0,paiements.reduce((t,r)=>t+r.montant,0)) : (fac.montantEncaisse||0);
+  const du=montantDu(fac);
+  let cumul=0, courante=null;
+  const phases=fac.phases.map((ph,i)=>{
+    const regle=Math.min(ph.amount, Math.max(0, encaisse-cumul));
+    cumul+=ph.amount;
+    const l={rang:i+1, label:ph.label||'Paiement', pct:ph.pct, amount:ph.amount, regle, etat:'avenir'};
+    if(regle>=ph.amount-0.5) l.etat='regle';
+    else if(!courante){ l.etat='maintenant'; courante=l; }
+    return l;
+  });
+  const maintenant=courante ? Math.max(0,Math.min(du-encaisse, courante.amount-courante.regle)) : 0;
+  // reçus contre-passés et leurs annulations : sans effet, on ne les liste pas
+  const effectifs=paiements.filter(r=>!r.reversedBy && !r.reversalOf);
+  return {du, encaisse, phases, courante, maintenant, apres:Math.max(0,du-encaisse-maintenant), paiements:effectifs};
+}
+function generateEcheancePDF(invNum){
+  const fac=loadJSON(STORAGE_KEY_DOCS,[]).find(x=>x.invNum===invNum);
+  if(!fac || fac.status==='annulee' || !Array.isArray(fac.phases) || !fac.phases.length){ showToast('⚠️ Pas d\'échéancier sur ce document.'); return; }
+  const st=situationEcheance(fac, loadJSON(STORAGE_KEY_RECUS,[]));
+  if(!st.courante || st.maintenant<=0){ showToast('💰 Toutes les échéances sont réglées.'); return; }
+
+  const {jsPDF}=window.jspdf;
+  const doc=new jsPDF({unit:'mm',format:'a4'});
+  const W=210, M=16;
+  const V=[102,36,131], O=[243,146,0], NR=[26,26,26], GR=[107,107,107], LN=[233,230,239], GREEN=[46,125,50];
+  const iss=Object.assign({}, DEFAULT_ISSUER, fac.issuer||{});
+  const num=invNum+'-E'+st.courante.rang;
+  const fr=iso=>new Date(iso+'T00:00:00').toLocaleDateString('fr-FR',{day:'2-digit',month:'long',year:'numeric'});
+  const today=new Date().toLocaleDateString('fr-FR',{day:'2-digit',month:'long',year:'numeric'});
+  const txt=(t,x,y,size,color,style,align)=>{ doc.setFont('helvetica',style||'normal'); doc.setFontSize(size); doc.setTextColor(...(color||NR)); doc.text(String(t),x,y,align?{align}:undefined); };
+  const line=(y,color,w)=>{ doc.setDrawColor(...(color||LN)); doc.setLineWidth(w||.3); doc.line(M,y,W-M,y); };
+  let y=15;
+
+  try{ doc.addImage('data:image/png;base64,'+LOGO_B64,'PNG',M,y,42,10.4); }catch(e){}
+  txt('Agence créative digitale',M,y+14.6,8,GR);
+  txt('FACTURE D\'ÉCHÉANCE',W-M,y+8,19,V,'bold','right');
+  txt('N° '+num,W-M,y+13.5,8.5,GR,'normal','right');
+  y+=20.5; line(y,LN,.4); y+=6.5;
+
+  const c2=M+68, c3=M+130, cl=fac.client||{};
+  doc.setDrawColor(...O); doc.setLineWidth(.6); doc.line(c2-6,y-1,c2-6,y+31); doc.line(c3-6,y-1,c3-6,y+31);
+  txt('PRESTATAIRE',M,y,7.3,GR,'bold'); txt('CLIENT',c2,y,7.3,GR,'bold'); txt('DATE D\'ÉMISSION',c3,y,7.3,GR,'bold');
+  txt('BaoPixel Digital Agency',M,y+4.8,9,NR,'bold');
+  companyLines(iss).forEach((l,i)=>txt(doc.splitTextToSize(stripEmoji(l),60)[0],M,y+8.7+3.9*i,8.1,[80,80,80]));
+  txt(stripEmoji(cl.name||'Client'),c2,y+4.8,9,NR,'bold');
+  const cls=[];
+  doc.setFontSize(8.1);
+  if(cl.addr) cls.push(...doc.splitTextToSize(stripEmoji(cl.addr),54).slice(0,2));
+  if(cl.country) cls.push(stripEmoji(cl.country));
+  if(cl.idValue) cls.push(stripEmoji((cl.idType||'Identifiant')+' : '+cl.idValue));
+  if(cl.ninea) cls.push('NINEA : '+stripEmoji(cl.ninea));
+  if(cl.tel) cls.push(cl.tel);
+  cls.slice(0,6).forEach((l,i)=>txt(l,c2,y+8.7+3.9*i,8.1,[80,80,80]));
+  txt(today,c3,y+4.8,8.6);
+  txt('ÉCHÉANCE',c3,y+11,7.3,GR,'bold'); txt('À réception',c3,y+15,8.6);
+  txt('FACTURE D\'ORIGINE',c3,y+21,7.3,GR,'bold'); txt(invNum,c3,y+25,8.6,NR,'bold');
+  txt('du '+fr(fac.issueDate||fac.invDate),c3,y+29,8,GR);
+  y+=38;
+
+  doc.setFontSize(8.7);
+  const objet=doc.splitTextToSize(stripEmoji(st.courante.label)+' — échéance '+st.courante.rang+' sur '+st.phases.length+' de la facture '+invNum,W-2*M-38);
+  const oh=3.5+objet.length*4.2;
+  doc.setFillColor(240,235,248); doc.rect(M,y,W-2*M,oh,'F'); doc.setFillColor(...O); doc.rect(M,y,1.4,oh,'F');
+  txt('OBJET',M+6,y+oh/2+1,8,V,'bold');
+  objet.forEach((l,i)=>txt(l,M+34,y+5.4+i*4.2,8.7));
+  y+=oh+9;
+
+  txt('ÉCHÉANCIER',M,y,9.5,V,'bold'); y+=3;
+  doc.setFillColor(...V); doc.rect(M,y,W-2*M,8,'F');
+  const white=[255,255,255];
+  txt('ÉTAPE',M+3,y+5.4,8.5,white,'bold'); txt('PART',M+108,y+5.4,8.5,white,'bold','right');
+  txt('MONTANT',M+142,y+5.4,8.5,white,'bold','right'); txt('SITUATION',W-M-3,y+5.4,8.5,white,'bold','right');
+  y+=8;
+  st.phases.forEach(p=>{
+    const now=p.etat==='maintenant';
+    if(now){ doc.setFillColor(253,241,222); doc.rect(M,y,W-2*M,9,'F'); }
+    doc.setFontSize(8.6);
+    txt(doc.splitTextToSize(p.rang+'. '+stripEmoji(p.label),86)[0],M+3,y+5.8,8.6,NR,now?'bold':'normal');
+    txt(fmtPct(p.pct)+' %',M+108,y+5.8,8.6,GR,'normal','right');
+    txt(FCFA(p.amount)+' F',M+142,y+5.8,8.6,NR,'bold','right');
+    const etat=p.etat==='regle' ? ['Réglé',GREEN] : now ? ['À payer',O] : ['À venir',GR];
+    txt(etat[0],W-M-3,y+5.8,8.6,etat[1],'bold','right');
+    y+=9; line(y);
+  });
+  y+=9;
+
+  const row=(label,value,color)=>{ txt(label,M,y,9,NR); txt(value,W-M,y,9,color||V,'bold','right'); line(y+2.2); y+=7; };
+  row('Montant total de la facture '+invNum, FCFA(st.du)+' FCFA');
+  row('Déjà réglé à ce jour', FCFA(st.encaisse)+' FCFA', GREEN);
+  const modes={especes:'Espèces',wave:'Wave',om:'Orange Money',banque:'Virement'};
+  st.paiements.slice(-6).forEach(r=>{
+    txt('Reçu '+r.recuNum+' du '+fr(r.date)+' ('+(modes[r.mode]||r.mode)+') : '+FCFA(r.montant)+' FCFA',M+4,y-1,7.8,GR,'italic'); y+=4.2;
+  });
+  y+=4;
+
+  doc.setFillColor(...O); doc.rect(M,y,W-2*M,14,'F');
+  txt('À PAYER MAINTENANT',M+4,y+8.8,11,white,'bold');
+  txt(FCFA(st.maintenant)+' FCFA',W-M-4,y+9.6,17,white,'bold','right');
+  y+=20;
+  doc.setFont('helvetica','bold'); doc.setFontSize(8.4);
+  doc.splitTextToSize('Soit : '+montantEnLettres(st.maintenant)+'.',W-2*M).forEach(l=>{ txt(l,M,y,8.4,NR,'bold'); y+=4.3; });
+  y+=4;
+  row('Restera à payer après ce règlement (échéances suivantes)', FCFA(st.apres)+' FCFA');
+  y+=3;
+
+  txt('Modalités de paiement : Wave · Orange Money · Virement · Espèces  ·  Devise : franc CFA (XOF)',M,y,8.2,GR); y+=4.3;
+  if(!(fac.tva>0)){ txt('TVA non applicable — entreprise non assujettie à la TVA.',M,y,8.2,GR); y+=4.3; }
+  if(COMPANY.bank){ txt(doc.splitTextToSize('Coordonnées bancaires : '+COMPANY.bank,W-2*M)[0],M,y,8.2,GR); y+=4.3; }
+  txt('Ce document appelle le règlement d\'une échéance de la facture '+invNum+' ; il ne constitue pas une facturation supplémentaire.',M,y,8.2,GR); y+=9;
+
+  y=Math.min(y,246);
+  txt('Pour BaoPixel — '+stripEmoji(iss.name),M,y,8.8,NR,'bold');
+  txt('Fait à '+COMPANY.city+', le '+today,M,y+4.4,8.2,GR);
+  try{ doc.addImage('data:image/png;base64,'+TAMPON_B64,'PNG',M,y+6,24,24); }catch(e){}
+  line(278);
+  txt(companyFooterLines()[0],W/2,283,7.2,GR,'normal','center');
+  txt(companyFooterLines()[1],W/2,288,7.2,GR,'normal','center');
+
+  doc.save('Echeance_BaoPixel_'+(cl.name||'Client').replace(/[^a-zA-Z0-9]/g,'_')+'_'+num+'.pdf');
+  showToast('💳 '+num+' — '+FCFA(st.maintenant)+' F à encaisser.');
 }
 
 // ==================== JOURNAL DE TRÉSORERIE (SMT) ====================
@@ -4399,6 +4566,7 @@ async function onAuthenticated(user){
   setSyncStatus('syncing');
   await migrateLocalDataToCloudIfNeeded();
   await pullAllFromCloud();
+  reconcileLedger();
   await flushPendingQueue();
   subscribeRealtime();
 }
