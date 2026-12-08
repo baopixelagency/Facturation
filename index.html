@@ -1502,7 +1502,9 @@ function renderDashboard(){
       const reste=montantDu(f)-(f.montantEncaisse||0);
       const days=daysBetween(f.invDate||f.createdAt.slice(0,10));
       const badge=ageBadge(days);
-      const partiel=(f.montantEncaisse||0)>0?` · reste ${FCFA(reste)} F`:'';
+      const demandee=(f.echeances||[]).find(e=>!echeanceReglee(f,e));
+      const partiel=((f.montantEncaisse||0)>0?` · reste ${FCFA(reste)} F`:'')+
+        (demandee?` · échéance demandée ${FCFA(demandee.situation.maintenant)} F`:'');
       return `<div class="dash-item">
         <div class="di-main"><div class="di-t">${f.client.name||'—'}</div>
         <div class="di-s">${f.invNum} · ${FCFA(montantDu(f))} F${partiel}</div></div>
@@ -2090,7 +2092,8 @@ function renderClasseur(){
     return `<tr><td>${dateStr}</td><td><b>${r.invNum}</b>${linkInfo}</td><td>${r.client.name||'—'}</td>`+
            `<td>${escHtml(r.typeName)}${r.gName?' · '+escHtml(r.gName):''}</td><td><b>${r.docType==='avoir'?'- ':''}${FCFA(montantDu(r))} F</b>${r.tva>0?`<br><small style="color:var(--gris-l)">dont TVA ${FCFA(r.tva)} F</small>`:''}${r.dedAmount>0?`<br><small style="color:var(--gris-l)">net · projet ${FCFA(r.total)} F</small>`:''}${r.docType==='facture'&&r.status==='partiel'?`<br><small style="color:#A66A00">reste ${FCFA(montantDu(r)-(r.montantEncaisse||0))} F</small>`:''}</td>`+
            `<td><span class="badge ${st.cls}">${st.txt}</span></td>`+
-           `<td><div class="row-actions">${actions}</div></td></tr>`;
+           `<td><div class="row-actions">${actions}</div></td></tr>`+
+           (r.echeances||[]).map(e=>ligneEcheance(r,e)).join('');
   }).join('');
 }
 function markStatus(invNum,status){
@@ -2379,20 +2382,62 @@ function situationEcheance(fac, recus){
   const effectifs=paiements.filter(r=>!r.reversedBy && !r.reversalOf);
   return {du, encaisse, phases, courante, maintenant, apres:Math.max(0,du-encaisse-maintenant), paiements:effectifs};
 }
-function generateEcheancePDF(invNum){
-  const fac=loadJSON(STORAGE_KEY_DOCS,[]).find(x=>x.invNum===invNum);
-  if(!fac || fac.status==='annulee' || !Array.isArray(fac.phases) || !fac.phases.length){ showToast('⚠️ Pas d\'échéancier sur ce document.'); return; }
+const SIGNATAIRES={'Tanor Fall':'Fondateur & Directeur Créatif','Séga Gueye':'Chef de projet Digital'};
+// garde la trace de la facture d'échéance sur la facture d'origine : ce n'est pas une nouvelle facture,
+// elle n'entre donc ni dans les totaux ni dans la numérotation
+function enregistrerEcheance(invNum, signataire){
+  const docs=loadJSON(STORAGE_KEY_DOCS,[]);
+  const fac=docs.find(x=>x.invNum===invNum);
+  if(!fac || fac.status==='annulee' || !Array.isArray(fac.phases) || !fac.phases.length){ showToast('⚠️ Pas d\'échéancier sur ce document.'); return null; }
   const st=situationEcheance(fac, loadJSON(STORAGE_KEY_RECUS,[]));
-  if(!st.courante || st.maintenant<=0){ showToast('💰 Toutes les échéances sont réglées.'); return; }
+  if(!st.courante || st.maintenant<=0){ showToast('💰 Toutes les échéances sont réglées.'); return null; }
+  const num=invNum+'-E'+st.courante.rang;
+  const liste=fac.echeances||[];
+  const ancienne=liste.find(e=>e.num===num);
+  let nom=signataire;
+  if(nom===undefined){
+    nom=prompt('Signataire de la facture '+num+' :', (ancienne&&ancienne.issuer.name) || (fac.issuer&&fac.issuer.name) || DEFAULT_ISSUER.name);
+    if(nom===null) return null;
+  }
+  nom=nom.trim()||DEFAULT_ISSUER.name;
+  const ech={num, date:(ancienne&&ancienne.date)||new Date().toISOString().slice(0,10),
+    issuer:{name:nom, role:SIGNATAIRES[nom]||''}, situation:st};
+  fac.echeances=[...liste.filter(e=>e.num!==num), ech];
+  saveJSON(STORAGE_KEY_DOCS,docs);
+  renderClasseur();
+  return ech;
+}
+// réglée dès que les encaissements couvrent le cumul demandé
+function echeanceReglee(fac, ech){
+  return (fac.montantEncaisse||0) >= ech.situation.encaisse+ech.situation.maintenant-0.5;
+}
+function ligneEcheance(fac, e){
+  const etat=echeanceReglee(fac,e) ? ['badge-payee','💰 Réglée'] : fac.status==='annulee' ? ['badge-refuse','🚫 Annulée'] : ['badge-partiel','⏳ À encaisser'];
+  const dateStr=new Date(e.date+'T00:00:00').toLocaleDateString('fr-FR',{day:'2-digit',month:'short',year:'numeric'});
+  return `<tr><td>${dateStr}</td><td>↳ <b>${e.num}</b><br><small style="color:var(--gris-l)">signée ${escHtml(e.issuer.name)}</small></td><td>${escHtml(fac.client.name||'—')}</td>`+
+    `<td>Échéance ${e.situation.courante.rang} sur ${e.situation.phases.length} · ${escHtml(e.situation.courante.label)}</td>`+
+    `<td><b>${FCFA(e.situation.maintenant)} F</b><br><small style="color:var(--gris-l)">incluse dans ${fac.invNum}</small></td>`+
+    `<td><span class="badge ${etat[0]}">${etat[1]}</span></td>`+
+    `<td><div class="row-actions"><button class="ra-btn" onclick="telechargerEcheance('${fac.invNum}','${e.num}')">⬇️ PDF</button></div></td></tr>`;
+}
+function generateEcheancePDF(invNum, signataire){
+  const ech=enregistrerEcheance(invNum, signataire);
+  if(ech) telechargerEcheance(invNum, ech.num);
+}
+function telechargerEcheance(invNum, numEch){
+  const fac=loadJSON(STORAGE_KEY_DOCS,[]).find(x=>x.invNum===invNum);
+  const ech=fac && (fac.echeances||[]).find(e=>e.num===numEch);
+  if(!ech){ showToast('Facture d\'échéance introuvable.'); return; }
+  const st=ech.situation;
 
   const {jsPDF}=window.jspdf;
   const doc=new jsPDF({unit:'mm',format:'a4'});
   const W=210, M=16;
   const V=[102,36,131], O=[243,146,0], NR=[26,26,26], GR=[107,107,107], LN=[233,230,239], GREEN=[46,125,50];
-  const iss=Object.assign({}, DEFAULT_ISSUER, fac.issuer||{});
-  const num=invNum+'-E'+st.courante.rang;
+  const iss=ech.issuer;
+  const num=ech.num;
   const fr=iso=>new Date(iso+'T00:00:00').toLocaleDateString('fr-FR',{day:'2-digit',month:'long',year:'numeric'});
-  const today=new Date().toLocaleDateString('fr-FR',{day:'2-digit',month:'long',year:'numeric'});
+  const today=fr(ech.date);
   const txt=(t,x,y,size,color,style,align)=>{ doc.setFont('helvetica',style||'normal'); doc.setFontSize(size); doc.setTextColor(...(color||NR)); doc.text(String(t),x,y,align?{align}:undefined); };
   const line=(y,color,w)=>{ doc.setDrawColor(...(color||LN)); doc.setLineWidth(w||.3); doc.line(M,y,W-M,y); };
   let y=15;
